@@ -1,0 +1,262 @@
+# ================================================================
+# LOGOX CLOUD INFRASTRUCTURE — Production Docker Compose
+# ================================================================
+# Stack : NPM · n8n (Queue Mode + Worker) · PostgreSQL 16 · Redis 7
+# Target: Google Cloud e2-standard-2 · Ubuntu 24.04 LTS
+#
+# BEFORE FIRST RUN:
+#   1. cp .env.example .env  →  fill in all values
+#   2. chmod +x infrastructure/postgres/init-n8n.sh
+#   3. docker compose up -d
+#
+# VERIFY LATEST PINNED VERSIONS AT:
+#   https://hub.docker.com/r/jc21/nginx-proxy-manager/tags
+#   https://hub.docker.com/r/n8nio/n8n/tags
+#   https://hub.docker.com/_/postgres/tags
+#   https://hub.docker.com/_/redis/tags
+# ================================================================
+
+services:
+
+  # ============================================================
+  # LAYER 1 — REVERSE PROXY & TLS TERMINATION
+  # Only service allowed to bind ports 80/443 on the host.
+  # ============================================================
+  npm:
+    image: jc21/nginx-proxy-manager:2.11.3
+    container_name: npm
+    restart: unless-stopped
+    ports:
+      - "80:80"     # HTTP  — NPM auto-redirects to HTTPS
+      - "443:443"   # HTTPS — all public traffic enters here
+      - "81:81"     # NPM Admin UI — RESTRICT THIS AFTER INITIAL SETUP
+                    # After setup: proxy this through NPM itself and
+                    # remove this port binding for full hardening.
+    volumes:
+      - npm_data:/data
+      - npm_letsencrypt:/etc/letsencrypt
+    networks:
+      - proxy_network
+    healthcheck:
+      test: ["CMD", "/bin/check-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================
+  # LAYER 2 — AUTOMATION ENGINE (Main Instance)
+  # Handles the UI, API, and webhook ingestion.
+  # Exposed to the internet ONLY through NPM — never directly.
+  # ============================================================
+  n8n:
+    image: n8nio/n8n:1.88.0
+    container_name: n8n
+    restart: unless-stopped
+    # No host port binding — NPM proxies to this container by name
+    environment:
+      # --- Database Connection ---
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: ${N8N_DB_USER}
+      DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+
+      # --- Security ---
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      N8N_SECURE_COOKIE: "true"   # Requires HTTPS — enforced by NPM
+
+      # --- Public Hosting ---
+      N8N_HOST: ${N8N_DOMAIN}
+      N8N_PORT: 5678
+      N8N_PROTOCOL: https
+      WEBHOOK_URL: https://${N8N_DOMAIN}/
+
+      # --- Queue Mode (delegates execution to n8n_worker) ---
+      EXECUTIONS_MODE: queue
+      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_PORT: 6379
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+
+      # --- Timezone & Logging ---
+      GENERIC_TIMEZONE: ${TIMEZONE}
+      N8N_LOG_LEVEL: info
+
+      # --- Execution Data Retention Policy ---
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: 168           # Retain last 7 days of logs
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all     # Always save failed runs
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none  # Set to 'all' to log every run
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "true"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - proxy_network    # Reachable by NPM for proxying
+      - backend_network  # Reaches postgres and redis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================
+  # LAYER 2 — AUTOMATION ENGINE (Worker Instance)
+  # Picks up jobs from the Redis queue and executes workflows.
+  # Scale horizontally: docker compose up --scale n8n_worker=3
+  # ============================================================
+  n8n_worker:
+    image: n8nio/n8n:1.88.0
+    container_name: n8n_worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      # --- Database (must be identical to n8n main) ---
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: ${N8N_DB_USER}
+      DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+
+      # --- Security (same key as n8n main — critical) ---
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+
+      # --- Queue Mode ---
+      EXECUTIONS_MODE: queue
+      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_PORT: 6379
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+
+      # --- Timezone ---
+      GENERIC_TIMEZONE: ${TIMEZONE}
+      N8N_LOG_LEVEL: info
+    volumes:
+      - n8n_data:/home/node/.n8n  # Shared volume with n8n main (binary files)
+    networks:
+      - backend_network  # Worker only needs backend — no proxy_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================
+  # LAYER 3 — CENTRAL RELATIONAL DATABASE
+  # Port 5432 is intentionally NOT exposed to the host.
+  # Access via: docker exec -it postgres psql -U $POSTGRES_USER
+  # ============================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      # These are passed through to the init script:
+      N8N_DB_USER: ${N8N_DB_USER}
+      N8N_DB_PASSWORD: ${N8N_DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Init script — runs ONLY on first startup (fresh volume)
+      - ./infrastructure/postgres/init-n8n.sh:/docker-entrypoint-initdb.d/01-init-n8n.sh:ro
+    networks:
+      - backend_network  # Internal only — never on proxy_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================
+  # LAYER 3 — QUEUE & CACHE LAYER
+  # Port 6379 is intentionally NOT exposed to the host.
+  # Password-protected. Memory-capped at 256 MB.
+  # ============================================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD}  # Exposed to container env for healthcheck
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend_network  # Internal only — never on proxy_network
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# ================================================================
+# NETWORKS
+# Two-tier isolation:
+#   proxy_network   → NPM ↔ n8n main (webhook/UI traffic)
+#   backend_network → n8n main + worker ↔ postgres + redis
+#
+# postgres and redis are NEVER on proxy_network.
+# NPM is NEVER on backend_network.
+# ================================================================
+networks:
+  proxy_network:
+    driver: bridge
+    name: logox_proxy_network
+  backend_network:
+    driver: bridge
+    name: logox_backend_network
+
+# ================================================================
+# VOLUMES
+# All named volumes ensure data survives container restarts,
+# image upgrades, and full stack redeployments.
+# ================================================================
+volumes:
+  npm_data:
+    name: logox_npm_data
+  npm_letsencrypt:
+    name: logox_npm_letsencrypt
+  n8n_data:
+    name: logox_n8n_data
+  postgres_data:
+    name: logox_postgres_data
+  redis_data:
+    name: logox_redis_data
